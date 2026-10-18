@@ -123,6 +123,7 @@ if(WIN32)
   # Define the executable target
   add_executable(BustedLauncher
     logo/lua-logo-olp-dist.rc # Windows resource file (icon/metadata)
+    logo/lua-olp.manifest     # UTF-8 activeCodePage manifest
     bin/busted.cpp            # Main C++ launcher logic
     "${BUSTED_HEADER_FILE}"   # Listing the header here makes it visible to MSBuild's dependency scanner
   )
