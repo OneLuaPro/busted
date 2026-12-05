@@ -12,6 +12,9 @@
  * - Environment Setup: Automatically configures Lua's 'package.path' and
  *   'package.cpath' using a custom C++/Lua bridge to find shared libraries and
  *   modules in the system-independent 'share' and 'lib' directories.
+ * - Runtime Environment: Sets up the process like OneLuaPro's lua.exe does
+ *   (lua.dll from 'lib/lua/<M.m>', CURL_CA_INFO pointing to the shipped CA
+ *   bundle 'etc/ssl/cert.pem' if unset, 'lib/3rdparty' prepended to PATH).
  * - Encoding Safety: Uses UTF-8 conversion for Windows WideChar paths to ensure 
  *   compatibility with the Lua interpreter.
  *
@@ -118,6 +121,87 @@ static const char* LUA_CPATHS[] = {
   NULL			// End of List
 };
 
+/* Sets the environment variable 'name' to the absolute path of 'file', but
+ * only if the user has not set it already and the file really exists.
+ * Same logic as setPathVarIfUnset() in OneLuaPro's lua.c. */
+static void SetPathVarIfUnset(const wchar_t *name, const wchar_t *file) {
+  wchar_t full[MAX_PATH_BUFFER];
+  if (GetEnvironmentVariableW(name, NULL, 0) != 0)
+    return;  /* respect the user's own setting */
+  if (_wfullpath(full, file, MAX_PATH_BUFFER) == NULL)
+    return;  /* resolves '..' and fails if the buffer is too small */
+  DWORD attr = GetFileAttributesW(full);
+  if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY))
+    return;  /* no bundle shipped: leave the variable alone */
+  _wputenv_s(name, full);
+}
+
+/* Returns true if 'dir' (already normalized by _wfullpath) is an entry of
+ * the semicolon-separated 'pathList'. Entries are normalized as well, so
+ * e.g. 'C:\Apps\OneLuaPro\bin\..\lib\3rdparty' (as set by lua.exe for its
+ * child processes) matches 'C:\Apps\OneLuaPro\lib\3rdparty'. */
+static bool PathListContains(const std::wstring &pathList, const wchar_t *dir) {
+  size_t start = 0;
+  while (start <= pathList.size()) {
+    size_t end = pathList.find(L';', start);
+    if (end == std::wstring::npos) end = pathList.size();
+    std::wstring entry = pathList.substr(start, end - start);
+    while (!entry.empty() && (entry.back() == L'\\' || entry.back() == L'/'))
+      entry.pop_back();
+    if (!entry.empty()) {
+      wchar_t full[MAX_PATH_BUFFER];
+      const wchar_t *cmp = _wfullpath(full, entry.c_str(), MAX_PATH_BUFFER)
+	? full : entry.c_str();
+      if (_wcsicmp(cmp, dir) == 0) return true;
+    }
+    start = end + 1;
+  }
+  return false;
+}
+
+static void SetupRuntimeEnvironment(const wchar_t *binDir) {
+  /* PORTABLE CA BUNDLE RESOLUTION FOR OneLuaPro:
+   * Same as in OneLuaPro's lua.exe. The bundle is resolved relative to the
+   * executable: '/bin/../etc/ssl/cert.pem'. CURL_CA_INFO is read e.g. by
+   * Lua-cURLv3; without it every HTTPS request fails certificate checks.
+   * Values set by the user win. _wputenv_s keeps the change local to
+   * this process and its children. It must happen before any module is
+   * loaded, as DLLs with a static CRT copy the environment at load time. */
+  wchar_t certPath[MAX_PATH_BUFFER];
+  int certLen = _snwprintf(certPath, MAX_PATH_BUFFER,
+			   L"%s\\..\\etc\\ssl\\cert.pem", binDir);
+  if (certLen > 0 && certLen < MAX_PATH_BUFFER) {
+    SetPathVarIfUnset(L"CURL_CA_INFO", certPath);
+  }
+
+  /* THIRD-PARTY DLL FOLDER FOR OneLuaPro:
+   * Same as in OneLuaPro's lua.exe. User-supplied runtime DLLs (e.g. Oracle
+   * Instant Client) go to '/lib/3rdparty'. The folder is put in FRONT of PATH
+   * of this process only, so that specs loading modules like luasql.oci8
+   * find their dependencies. Unlike lua.exe, the entry is normalized and not
+   * added twice (e.g. when busted.exe is started from lua.exe via os.execute). */
+  wchar_t extDir[MAX_PATH_BUFFER];
+  int extLen = _snwprintf(extDir, MAX_PATH_BUFFER, L"%s\\..\\lib\\3rdparty", binDir);
+  if (extLen > 0 && extLen < MAX_PATH_BUFFER) {
+    wchar_t fullExtDir[MAX_PATH_BUFFER];
+    if (_wfullpath(fullExtDir, extDir, MAX_PATH_BUFFER) == NULL)
+      return;
+    wchar_t *oldPath = NULL;
+    size_t oldLen = 0;
+    _wdupenv_s(&oldPath, &oldLen, L"PATH");
+    std::wstring current = oldPath ? oldPath : L"";
+    free(oldPath);
+    if (PathListContains(current, fullExtDir))
+      return;
+    std::wstring newPath = fullExtDir;
+    if (!current.empty()) {
+      newPath += L";";
+      newPath += current;
+    }
+    _wputenv_s(L"PATH", newPath.c_str());
+  }
+}
+
 static void SetupDeterministicDllResolution(){
   /* DETERMINISTIC DLL RESOLUTION FOR ONELUAPRO:
    * To keep the '/bin' directory clean, we do not load 'lua.dll' from there.
@@ -150,6 +234,9 @@ static void SetupDeterministicDllResolution(){
        * Since lua.dll is delay-loaded, it will be successfully
        * found in the version-specific sub-directory. */
       SetDllDirectoryW(dllDir);
+
+      /* Same environment as lua.exe: CA bundle and lib\3rdparty in PATH */
+      SetupRuntimeEnvironment(exePath);
     }
   }
 }
