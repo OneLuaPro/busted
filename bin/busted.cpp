@@ -15,6 +15,11 @@
  * - Runtime Environment: Sets up the process like OneLuaPro's lua.exe does
  *   (lua.dll from 'lib/lua/<M.m>', CURL_CA_INFO pointing to the shipped CA
  *   bundle 'etc/ssl/cert.pem' if unset, 'lib/3rdparty' prepended to PATH).
+ * - Interpreter in arg[-1]: Names the lua.exe next to this EXE, as if the
+ *   script had been started with 'lua busted'. Specs use it to start a second
+ *   Lua, e.g. with Penlight's app.lua().
+ * - Exit Code: 0 if all tests passed, non-zero if tests failed or if busted
+ *   itself stopped with a Lua error.
  * - Encoding Safety: Uses UTF-8 conversion for Windows WideChar paths to ensure 
  *   compatibility with the Lua interpreter.
  *
@@ -241,6 +246,16 @@ static void SetupDeterministicDllResolution(){
   }
 }
 
+/* Returns the full path of the 'lua.exe' in 'binDir' as UTF-8, or an empty
+ * string if there is no such file. */
+static std::string FindLuaExe(const wchar_t *binDir) {
+  std::wstring luaExe = std::wstring(binDir) + L"\\lua.exe";
+  DWORD attr = GetFileAttributesW(luaExe.c_str());
+  if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY))
+    return std::string();
+  return WideCharToUTF8(luaExe.c_str());
+}
+
 int main(int argc, char** argv) {
 
   // Modity DLL search path
@@ -254,11 +269,14 @@ int main(int argc, char** argv) {
   }
 
   // Navigate two levels up from <INSTALL_PREFIX>/bin/busted.exe to <INSTALL_PREFIX>
+  // and look for lua.exe in <INSTALL_PREFIX>/bin on the way
 #ifdef USE_PATHCCH
   PathCchRemoveFileSpec(installPrefix, PATHCCH_MAX_CCH);
+  std::string luaExe = FindLuaExe(installPrefix);
   PathCchRemoveFileSpec(installPrefix, PATHCCH_MAX_CCH);
 #else
   PathRemoveFileSpecW(installPrefix);
+  std::string luaExe = FindLuaExe(installPrefix);
   PathRemoveFileSpecW(installPrefix);
 #endif
   std::string utf8Prefix = WideCharToUTF8(installPrefix);
@@ -278,6 +296,11 @@ int main(int argc, char** argv) {
   for (int i = 0; i < argc; i++) {
     lua_pushstring(L, argv[i]);
     lua_rawseti(L, -2, i);
+  }
+  // arg[-1] is the interpreter, like in 'lua busted'; stays nil without lua.exe
+  if (!luaExe.empty()) {
+    lua_pushstring(L, luaExe.c_str());
+    lua_rawseti(L, -2, -1);
   }
   lua_setglobal(L, "arg");
 
@@ -310,11 +333,18 @@ int main(int argc, char** argv) {
   }
   // Lua state now fully initialized with all standard search paths
 
+  // Failed tests do not get past lua_pcall(), busted calls os.exit(1) for them.
+  // This is for Lua errors that nobody caught.
+  int exitCode = EXIT_FAILURE;
+
   // Use loadbuffer, because it works with byte-arrays ans sizes
   if (luaL_loadbuffer(L, (const char*)busted_source_bytes,
 		      busted_source_size, "@bin/busted") == LUA_OK) {
     // Execute the chunk
-    if (lua_pcall(L, 0, LUA_MULTRET, 0) != LUA_OK) {
+    if (lua_pcall(L, 0, LUA_MULTRET, 0) == LUA_OK) {
+      exitCode = EXIT_SUCCESS;
+    }
+    else {
       fprintf(stderr, "%s: Runtime error: %s\n", appName, lua_tostring(L, -1));
     }
   }
@@ -323,5 +353,5 @@ int main(int argc, char** argv) {
   }
 
   lua_close(L);
-  return 0;
+  return exitCode;
 }
